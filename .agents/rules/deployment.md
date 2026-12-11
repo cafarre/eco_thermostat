@@ -27,13 +27,6 @@ if (Test-Path "\\vmhaos\config\custom_components\eco_thermostat\__pycache__") {
 }
 ```
 
-## 4. Reinicio de Home Assistant
-Los cambios en módulos de un `custom_component` no se recargan en caliente; requieren reiniciar Home Assistant Core:
-- Invocar el servicio de reinicio mediante la herramienta MCP `ha_call_service`:
-  ```json
-  {
-    "domain": "homeassistant",
-    "service": "restart"
-  }
-  ```
-- O consultar al usuario para que lo reinicie desde la interfaz si prefiere hacerlo manualmente.
+## 4. Recarga o Reinicio de Home Assistant
+- **Priorizar la recarga de la integración**: Cuando los cambios no afecten al núcleo o se puedan aplicar recargando la entrada de configuración (por ejemplo, iconos en `brand/`, traducciones o recarga de entidad/config_entry), recargar únicamente la integración o indicarlo al usuario.
+- **PROHIBIDO reiniciar Home Assistant sin permiso explícito**: NUNCA invocar `homeassistant.restart` automáticamente. Si los cambios en módulos Python del `custom_component` requieren reiniciar Home Assistant Core, **preguntar siempre antes al usuario** y esperar su confirmación explícita (o dejar que lo reinicie manualmente desde la interfaz).
