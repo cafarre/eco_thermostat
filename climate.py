@@ -66,11 +66,16 @@ from . import DOMAIN, PLATFORMS
 from .const import (
     ATTR_HVAC_STATE,
     ATTR_HVAC_STATE_PREVIOUS,
+    CONF_WAITING_TEMP_MODE,
     CONF_WINDOW_SENSOR,
     DEFAULT_DOOR_OPEN_DELAY_SECONDS,
     DEFAULT_WINDOW_OPEN_DELAY_SECONDS,
     HVACState,
     VALID_PREVIOUS_HVAC_STATES,
+    WAITING_TEMP_MAX_SECONDS,
+    WAITING_TEMP_MIN_SECONDS,
+    WAITING_TEMP_MODE_DYNAMIC,
+    WAITING_TEMP_MODE_REMAINING_REOPEN,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -189,6 +194,9 @@ PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend(
             cv.ensure_list, [SCHEDULE_SCHEMA]
         ),
         vol.Optional(CONF_MAX_TIME_ON): cv.positive_time_period,
+        vol.Optional(
+            CONF_WAITING_TEMP_MODE, default=WAITING_TEMP_MODE_REMAINING_REOPEN
+        ): vol.In([WAITING_TEMP_MODE_REMAINING_REOPEN, WAITING_TEMP_MODE_DYNAMIC]),
     }
 ).extend({vol.Optional(v): vol.Coerce(float) for (k, v) in CONF_PRESETS.items()})
 
@@ -277,6 +285,9 @@ def create_eco_thermostat(
     schedule_temp_holidays = config.get(CONF_SCHEDULE_TEMP_HOLIDAY) or []
     max_time_on = _parse_duration(config.get(CONF_MAX_TIME_ON))
     window_sensor = config.get(CONF_WINDOW_SENSOR)
+    waiting_temp_mode = config.get(
+        CONF_WAITING_TEMP_MODE, WAITING_TEMP_MODE_REMAINING_REOPEN
+    )
 
     return EcoThermostat(
         name,
@@ -305,6 +316,7 @@ def create_eco_thermostat(
         schedule_temp_holidays,
         max_time_on,
         window_sensor,
+        waiting_temp_mode,
     )
 
 
@@ -417,6 +429,7 @@ class EcoThermostat(ClimateEntity, RestoreEntity):
         schedule_temp_holidays,
         max_time_on,
         window_sensor=None,
+        waiting_temp_mode=WAITING_TEMP_MODE_REMAINING_REOPEN,
     ) -> None:
         """Initialize the thermostat."""
         self._attr_name = name
@@ -466,9 +479,13 @@ class EcoThermostat(ClimateEntity, RestoreEntity):
         self._hvac_state = HVACState.AUTO
         self._hvac_state_previous = HVACState.AUTO
         self._window_sensor = window_sensor
+        self._waiting_temp_mode = waiting_temp_mode
         self._child_window_sensors: list[str] = []
         self._pending_open_timers: dict[str, Callable[[], None]] = {}
         self._unsub_waiting_temp = None
+        self._waiting_temp_end: datetime | None = None
+        self._waiting_temp_remaining_seconds: float | None = None
+        self._window_opened_at: datetime | None = None
         self._timer_duration = None
         self._manual_duration_minutes = 30
         self._manual_timer_end: datetime | None = None
@@ -661,6 +678,25 @@ class EcoThermostat(ClimateEntity, RestoreEntity):
                 self._hvac_state = HVACState.AUTO
                 if self._hvac_state_previous == HVACState.MANUAL:
                     self._hvac_state_previous = HVACState.AUTO
+
+            if (waiting_end := old_state.attributes.get("waiting_temp_end")) is not None:
+                try:
+                    parsed_waiting_end = dt_util.parse_datetime(waiting_end)
+                    now = dt_util.utcnow()
+                    if parsed_waiting_end is not None and self._hvac_state == HVACState.WAITING_TEMP:
+                        if now >= parsed_waiting_end:
+                            self._waiting_temp_end = None
+                            self._hvac_state = (
+                                self._hvac_state_previous
+                                if self._hvac_state_previous in VALID_PREVIOUS_HVAC_STATES
+                                else HVACState.AUTO
+                            )
+                        else:
+                            self._waiting_temp_end = parsed_waiting_end
+                    else:
+                        self._waiting_temp_end = None
+                except Exception:
+                    self._waiting_temp_end = None
 
         else:
             # No previous state, try and restore defaults
@@ -874,10 +910,71 @@ class EcoThermostat(ClimateEntity, RestoreEntity):
         await self.async_set_manual_duration_minutes(minutes)
 
     def _cancel_waiting_temp_timer(self) -> None:
-        """Cancel the 10-minute waiting temp timer if running."""
+        """Cancel the waiting temp timer if running."""
         if self._unsub_waiting_temp is not None:
             self._unsub_waiting_temp()
             self._unsub_waiting_temp = None
+        self._waiting_temp_end = None
+
+    def _schedule_waiting_temp_timer(self, wait_seconds: float) -> None:
+        """Schedule the waiting temp timer for the given duration in seconds."""
+        self._cancel_waiting_temp_timer()
+        seconds = max(1.0, float(wait_seconds))
+        self._waiting_temp_end = dt_util.utcnow() + timedelta(seconds=seconds)
+
+        @callback
+        def _waiting_expired(_=None):
+            self._unsub_waiting_temp = None
+            self._waiting_temp_end = None
+            _LOGGER.info(
+                "EcoThermostat %s: Waiting temp timer expired. Restoring previous state",
+                self.entity_id or self.name,
+            )
+            self.hass.create_task(self._async_restore_previous_state())
+
+        self._unsub_waiting_temp = async_call_later(
+            self.hass,
+            seconds,
+            _waiting_expired,
+        )
+
+    def _calculate_waiting_temp_seconds(self, now: datetime) -> int:
+        """Calculate the WAITING_TEMP duration in seconds based on the configured mode."""
+        open_duration = (
+            max(0.0, (now - self._window_opened_at).total_seconds())
+            if self._window_opened_at is not None
+            else 0.0
+        )
+
+        if self._waiting_temp_mode == WAITING_TEMP_MODE_DYNAMIC:
+            delta_t = (
+                max(0.0, float(self._target_temp - self._cur_temp))
+                if (self._target_temp is not None and self._cur_temp is not None)
+                else 0.0
+            )
+            temp_ratio = min(1.0, delta_t / 2.0)
+            open_ratio = min(1.0, open_duration / float(WAITING_TEMP_MAX_SECONDS))
+            base_wait = WAITING_TEMP_MIN_SECONDS + (
+                WAITING_TEMP_MAX_SECONDS - WAITING_TEMP_MIN_SECONDS
+            ) * (0.6 * temp_ratio + 0.4 * open_ratio)
+            if self._waiting_temp_remaining_seconds is not None:
+                reopen_cap = max(
+                    float(WAITING_TEMP_MIN_SECONDS),
+                    self._waiting_temp_remaining_seconds + open_duration,
+                )
+                raw_wait = min(base_wait, reopen_cap)
+            else:
+                raw_wait = base_wait
+        else:
+            if self._waiting_temp_remaining_seconds is not None:
+                raw_wait = self._waiting_temp_remaining_seconds + open_duration
+            else:
+                raw_wait = float(WAITING_TEMP_MAX_SECONDS)
+
+        return max(
+            WAITING_TEMP_MIN_SECONDS,
+            min(WAITING_TEMP_MAX_SECONDS, round(raw_wait)),
+        )
 
     def _get_associated_window_entities(self) -> list[str]:
         """Get child entity_ids from the configured window binary_sensor if it is a group."""
@@ -1122,6 +1219,18 @@ class EcoThermostat(ClimateEntity, RestoreEntity):
             "EcoThermostat %s: Window opened. Setting state to WINDOW_OPEN",
             self.entity_id or self.name,
         )
+        now = dt_util.utcnow()
+        if (
+            self._hvac_state == HVACState.WAITING_TEMP
+            and self._waiting_temp_end is not None
+        ):
+            self._waiting_temp_remaining_seconds = max(
+                0.0, (self._waiting_temp_end - now).total_seconds()
+            )
+        else:
+            self._waiting_temp_remaining_seconds = None
+
+        self._window_opened_at = now
         self._cancel_all_pending_open_timers()
         self._cancel_waiting_temp_timer()
 
@@ -1154,36 +1263,30 @@ class EcoThermostat(ClimateEntity, RestoreEntity):
                 is_below = True
 
         if is_below:
+            now = dt_util.utcnow()
+            wait_seconds = self._calculate_waiting_temp_seconds(now)
             _LOGGER.info(
-                "EcoThermostat %s: Current temp %.1f < Target temp %.1f - 0.2. Setting state to WAITING_TEMP (10 min timer)",
+                "EcoThermostat %s: Current temp %.1f < Target temp %.1f - 0.2. Setting state to WAITING_TEMP (%ds timer, mode=%s)",
                 self.entity_id or self.name,
                 self._cur_temp,
                 self._target_temp,
+                wait_seconds,
+                self._waiting_temp_mode,
             )
             self._hvac_state = HVACState.WAITING_TEMP
             self._hvac_mode = HVACMode.OFF
             if self._is_device_active:
                 await self._async_heater_turn_off()
 
-            self._cancel_waiting_temp_timer()
-
-            @callback
-            def _waiting_expired(_=None):
-                self._unsub_waiting_temp = None
-                _LOGGER.info(
-                    "EcoThermostat %s: Waiting temp timer (10 min) expired. Restoring previous state",
-                    self.entity_id or self.name,
-                )
-                self.hass.create_task(self._async_restore_previous_state())
-
-            self._unsub_waiting_temp = async_call_later(
-                self.hass,
-                600,
-                _waiting_expired,
-            )
+            self._waiting_temp_remaining_seconds = None
+            self._window_opened_at = None
+            self._schedule_waiting_temp_timer(wait_seconds)
             self._async_notify_listeners()
             self.async_write_ha_state()
         else:
+            self._waiting_temp_remaining_seconds = None
+            self._window_opened_at = None
+            self._waiting_temp_end = None
             _LOGGER.info(
                 "EcoThermostat %s: Temperature recovered or not below threshold. Restoring previous state immediately",
                 self.entity_id or self.name,
@@ -1194,6 +1297,8 @@ class EcoThermostat(ClimateEntity, RestoreEntity):
         """Restore HVACState from HVACStatePrevious."""
         self._cancel_all_pending_open_timers()
         self._cancel_waiting_temp_timer()
+        self._waiting_temp_remaining_seconds = None
+        self._window_opened_at = None
 
         target_state = self._hvac_state_previous
         if target_state not in VALID_PREVIOUS_HVAC_STATES:
@@ -1253,17 +1358,14 @@ class EcoThermostat(ClimateEntity, RestoreEntity):
                     and self._cur_temp >= self._target_temp
                 ):
                     await self._async_restore_previous_state()
+                elif self._waiting_temp_end is not None:
+                    remaining = (self._waiting_temp_end - dt_util.utcnow()).total_seconds()
+                    if remaining <= 0:
+                        await self._async_restore_previous_state()
+                    else:
+                        self._schedule_waiting_temp_timer(remaining)
                 else:
-                    self._cancel_waiting_temp_timer()
-
-                    @callback
-                    def _waiting_expired(_=None):
-                        self._unsub_waiting_temp = None
-                        self.hass.create_task(self._async_restore_previous_state())
-
-                    self._unsub_waiting_temp = async_call_later(
-                        self.hass, 600, _waiting_expired
-                    )
+                    self._schedule_waiting_temp_timer(WAITING_TEMP_MAX_SECONDS)
             else:
                 if self._hvac_state in (HVACState.AUTO, HVACState.MANUAL):
                     self._hvac_mode = HVACMode.COOL if self.ac_mode else HVACMode.HEAT
@@ -1781,6 +1883,16 @@ class EcoThermostat(ClimateEntity, RestoreEntity):
             timer_remaining_seconds = max(
                 0, int((self._manual_timer_end - dt_util.utcnow()).total_seconds())
             )
+        waiting_temp_end = (
+            self._waiting_temp_end.isoformat()
+            if self._waiting_temp_end is not None
+            else None
+        )
+        waiting_temp_remaining_seconds = 0
+        if self._waiting_temp_end is not None:
+            waiting_temp_remaining_seconds = max(
+                0, int((self._waiting_temp_end - dt_util.utcnow()).total_seconds())
+            )
         return {
             "hot_tolerance": self._hot_tolerance,
             "cold_tolerance": self._cold_tolerance,
@@ -1788,6 +1900,9 @@ class EcoThermostat(ClimateEntity, RestoreEntity):
             "hvac_state": self._hvac_state,
             "hvac_state_previous": self._hvac_state_previous,
             "window_sensor": self._window_sensor,
+            "waiting_temp_mode": self._waiting_temp_mode,
+            "waiting_temp_end": waiting_temp_end,
+            "waiting_temp_remaining_seconds": waiting_temp_remaining_seconds,
             "timer_duration": self._timer_duration,
             "timer_finishes_at": timer_finishes_at,
             "manual_duration_minutes": self._manual_duration_minutes,

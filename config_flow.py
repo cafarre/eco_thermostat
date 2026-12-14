@@ -45,9 +45,12 @@ from .const import (
     CONF_SENSOR,
     CONF_TARGET_TEMP,
     CONF_TARGET_TEMP_STEP,
+    CONF_WAITING_TEMP_MODE,
     DEFAULT_NAME,
     DEFAULT_TOLERANCE,
     DOMAIN,
+    WAITING_TEMP_MODE_DYNAMIC,
+    WAITING_TEMP_MODE_REMAINING_REOPEN,
 )
 
 PRECISION_OPTIONS = [
@@ -230,6 +233,18 @@ class EcoThermostatConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 ),
                 vol.Optional(CONF_WINDOW_SENSOR): selector.EntitySelector(
                     selector.EntitySelectorConfig(domain="binary_sensor")
+                ),
+                vol.Optional(
+                    CONF_WAITING_TEMP_MODE, default=WAITING_TEMP_MODE_REMAINING_REOPEN
+                ): selector.SelectSelector(
+                    selector.SelectSelectorConfig(
+                        options=[
+                            WAITING_TEMP_MODE_REMAINING_REOPEN,
+                            WAITING_TEMP_MODE_DYNAMIC,
+                        ],
+                        mode=selector.SelectSelectorMode.DROPDOWN,
+                        translation_key="waiting_temp_mode",
+                    )
                 ),
                 vol.Optional(CONF_CALENDAR_HOLIDAYS): selector.EntitySelector(
                     selector.EntitySelectorConfig(domain="calendar")
@@ -464,6 +479,21 @@ class EcoThermostatOptionsFlowHandler(config_entries.OptionsFlow):
                     CONF_WINDOW_SENSOR, default=self._get_val(CONF_WINDOW_SENSOR)
                 ): selector.EntitySelector(
                     selector.EntitySelectorConfig(domain="binary_sensor")
+                ),
+                vol.Optional(
+                    CONF_WAITING_TEMP_MODE,
+                    default=self._get_val(
+                        CONF_WAITING_TEMP_MODE, WAITING_TEMP_MODE_REMAINING_REOPEN
+                    ),
+                ): selector.SelectSelector(
+                    selector.SelectSelectorConfig(
+                        options=[
+                            WAITING_TEMP_MODE_REMAINING_REOPEN,
+                            WAITING_TEMP_MODE_DYNAMIC,
+                        ],
+                        mode=selector.SelectSelectorMode.DROPDOWN,
+                        translation_key="waiting_temp_mode",
+                    )
                 ),
                 vol.Optional(
                     CONF_CALENDAR_HOLIDAYS, default=self._get_val(CONF_CALENDAR_HOLIDAYS)
